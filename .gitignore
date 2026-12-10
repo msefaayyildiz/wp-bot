@@ -1,0 +1,7 @@
+.venv/
+session.sqlite3*
+sent.json
+sent.tmp
+bot.log
+pip*.log
+__pycache__/

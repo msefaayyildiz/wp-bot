@@ -1,0 +1,371 @@
+"""WhatsApp doğum günü botu.
+
+Kullanım:
+    python bot.py              # WhatsApp'a bağlanır (ilk seferde QR), servis gibi çalışır
+    python bot.py --dry-run    # WhatsApp'a bağlanmadan kontrol eder, hiçbir şey göndermez
+    python bot.py --dry-run --as-of "2026-03-15 10:00"   # belirli bir tarih/saatte ne olurdu?
+    python bot.py --test 905XXXXXXXXX "Merhaba"          # listede OLMAYAN bir numaraya test mesajı
+
+GÜVENLİK KURALLARI (hepsi kodda zorunlu):
+  1. Mesaj yalnızca contacts.csv içindeki kişilere ve yalnızca o kişinin doğum günü olan takvim günü gider.
+  2. Gönderim penceresi SEND_FROM..SEND_UNTIL arasıdır (şu an 00:00-23:59, yani tüm gün). Pencere daraltılırsa
+     kaçırılan mesaj ertelenmez, o yıl atlanır.
+  3. Her göndermeden hemen önce tarih/saat yeniden kontrol edilir (gece yarısı geçilse bile yanlış güne mesaj gitmez).
+  4. Aynı kişiye yılda bir kez gider. Deneme gönderimden ÖNCE kaydedilir (çökme olsa bile çift mesaj olmaz).
+  5. Hatalı denemeler en fazla MAX_ATTEMPTS kez, RETRY_AFTER aralıkla tekrarlanır.
+  6. Günde en fazla MAX_PER_DAY mesaj gider.
+  7. contacts.csv hatalıysa (kötü telefon/tarih, tekrar eden numara, bozuk mesaj) HİÇBİR mesaj gitmez.
+  8. --test, listedeki numaralara mesaj atmayı reddeder.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import logging
+import os
+import random
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Callable
+from zoneinfo import ZoneInfo
+
+BASE = Path(__file__).parent
+CONTACTS_FILE = BASE / "contacts.csv"
+STATE_FILE = BASE / "sent.json"
+LOG_FILE = BASE / "bot.log"
+SESSION_DB = str(BASE / "session.sqlite3")
+
+TZ = ZoneInfo("Europe/Istanbul")
+SEND_FROM = (0, 0)                    # bu saatten önce gönderilmez (00:00 = gün başı)
+SEND_UNTIL = (24, 0)                  # bu saatten sonra gönderilmez (24:00 = gün sonu, yani tüm gün açık)
+MAX_PER_DAY = 5                       # bir günde en fazla bu kadar mesaj
+MAX_ATTEMPTS = 3                      # bir kişi için günlük en fazla deneme
+RETRY_AFTER = timedelta(minutes=10)   # başarısız denemeler arası bekleme
+DELAY_BETWEEN_MESSAGES = (20, 60)     # saniye; art arda mesajlar arası rastgele bekleme
+CHECK_INTERVAL = 60                   # saniye; zamanlayıcı kontrol sıklığı
+
+# Kişiye özel mesaj yoksa bunlardan biri rastgele seçilir. {name} yerine isim gelir.
+MESSAGES = [
+    "İyi ki doğdun {name}! 🎂 Yeni yaşın sağlık, huzur ve mutluluk getirsin. 🎉",
+    "Doğum günün kutlu olsun {name}! 🎈 Nice mutlu yıllara! 🥳",
+    "{name}, yeni yaşın hayırlı olsun! 🎁 Dilediğin her şey gerçek olsun. 🎂",
+]
+
+log = logging.getLogger("birthday-bot")
+
+
+class ConfigError(Exception):
+    """contacts.csv hatalı; bu durumda hiçbir mesaj gönderilmez."""
+
+
+@dataclass(frozen=True)
+class Contact:
+    name: str
+    phone: str
+    day: int
+    month: int
+    message: str | None = None   # None -> MESSAGES havuzundan rastgele
+
+
+# ---------- Kişi listesi ----------
+
+def normalize_phone(phone: str) -> str:
+    """'+90 555 111 22 33' -> '905551112233'."""
+    return "".join(ch for ch in phone if ch.isdigit())
+
+
+def parse_birthday(text: str) -> tuple[int, int]:
+    """'15-03' veya '15-03-1990' -> (gün, ay). Geçersizse ConfigError."""
+    try:
+        parts = text.strip().split("-")
+        day, month = int(parts[0]), int(parts[1])
+        date(2000, month, day)  # 2000 artık yıl: 29-02 geçerli sayılır
+        return day, month
+    except (ValueError, IndexError):
+        raise ConfigError(f"Geçersiz doğum günü: {text!r} (GG-AA biçiminde olmalı)") from None
+
+
+def check_template(template: str, name: str) -> None:
+    try:
+        template.format(name=name)
+    except (KeyError, IndexError, ValueError) as e:
+        raise ConfigError(
+            f"{name} için mesajda geçersiz yer tutucu ({e!r}). Sadece {{name}} kullanılabilir."
+        ) from None
+
+
+def load_contacts(path: Path | None = None) -> list[Contact]:
+    path = path or CONTACTS_FILE
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as e:
+        raise ConfigError(f"{path.name} okunamadı: {e}") from None
+
+    lines = text.splitlines()
+    if not lines:
+        return []
+    # Türkçe Excel CSV'yi ';' ile kaydeder; ayracı başlıktan anla.
+    delimiter = ";" if lines[0].count(";") > lines[0].count(",") else ","
+    reader = csv.DictReader(lines, delimiter=delimiter)
+    reader.fieldnames = [(h or "").strip().lower() for h in (reader.fieldnames or [])]
+    missing = {"name", "phone", "birthday"} - set(reader.fieldnames)
+    if missing:
+        raise ConfigError(f"{path.name} başlığında eksik sütun(lar): {', '.join(sorted(missing))}")
+
+    contacts: list[Contact] = []
+    seen: set[str] = set()
+    for lineno, row in enumerate(reader, start=2):
+        if not any((v or "").strip() for v in row.values() if isinstance(v, str)):
+            continue  # tamamen boş satır
+        name = (row["name"] or "").strip()
+        if not name:
+            raise ConfigError(f"Satır {lineno}: isim boş")
+        phone = normalize_phone(row["phone"] or "")
+        if not (11 <= len(phone) <= 15) or phone.startswith("0"):
+            raise ConfigError(
+                f"Satır {lineno} ({name}): telefon ülke koduyla yazılmalı, örn. 905551112233 (bulunan: {row['phone']!r})"
+            )
+        if phone in seen:
+            raise ConfigError(f"Satır {lineno} ({name}): {phone} numarası listede birden fazla var")
+        seen.add(phone)
+        day, month = parse_birthday(row["birthday"] or "")
+        message = (row.get("message") or "").strip() or None
+        if message:
+            check_template(message, name)
+        contacts.append(Contact(name, phone, day, month, message))
+    return contacts
+
+
+def is_birthday(contact: Contact, today: date) -> bool:
+    if (contact.day, contact.month) == (today.day, today.month):
+        return True
+    # 29 Şubat doğumlular artık yıl olmayan yıllarda 28 Şubat'ta kutlanır
+    leap = today.year % 4 == 0 and (today.year % 100 != 0 or today.year % 400 == 0)
+    return (contact.day, contact.month) == (29, 2) and not leap and (today.day, today.month) == (28, 2)
+
+
+def build_message(contact: Contact) -> str:
+    template = contact.message or random.choice(MESSAGES)
+    return template.format(name=contact.name)
+
+
+# ---------- Durum kaydı (kim, ne zaman, kaç kez denendi) ----------
+
+def load_state() -> dict:
+    if not STATE_FILE.exists():
+        return {}
+    raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    state: dict = {}
+    for year, value in raw.items():
+        if isinstance(value, list):  # eski biçim: {"2026": ["905..."]}
+            state[year] = {p: {"attempts": 1, "sent_at": "eski-kayit"} for p in value}
+        else:
+            state[year] = value
+    return state
+
+
+def save_state(state: dict) -> None:
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
+
+
+def record_attempt(phone: str, now: datetime) -> None:
+    state = load_state()
+    entry = state.setdefault(str(now.year), {}).setdefault(phone, {"attempts": 0, "sent_at": None})
+    entry["attempts"] += 1
+    entry["last_attempt"] = now.isoformat()
+    save_state(state)
+
+
+def mark_sent(phone: str, now: datetime) -> None:
+    state = load_state()
+    state[str(now.year)][phone]["sent_at"] = now.isoformat()
+    save_state(state)
+
+
+def sent_on(state: dict, day: date) -> int:
+    entries = state.get(str(day.year), {}).values()
+    return sum(1 for e in entries if (e.get("sent_at") or "").startswith(day.isoformat()))
+
+
+# ---------- Güvenlik kapısı ----------
+
+def check_sendable(contact: Contact, now: datetime, state: dict) -> str | None:
+    """None -> şimdi gönderilebilir. Aksi halde nedenini döndürür."""
+    today = now.date()
+    if not is_birthday(contact, today):
+        return "bugün doğum günü değil"
+    hm = (now.hour, now.minute)
+    if hm < SEND_FROM:
+        return "henüz gönderim saati değil"
+    if hm >= SEND_UNTIL:
+        return "gönderim penceresi kapandı (ertesi güne ertelenmez)"
+    entry = state.get(str(today.year), {}).get(contact.phone, {})
+    if entry.get("sent_at"):
+        return "bu yıl zaten gönderildi"
+    if entry.get("attempts", 0) >= MAX_ATTEMPTS:
+        return f"deneme limiti doldu ({MAX_ATTEMPTS})"
+    last = entry.get("last_attempt")
+    if last and now - datetime.fromisoformat(last) < RETRY_AFTER:
+        return "yeniden deneme için bekleniyor"
+    if sent_on(state, today) >= MAX_PER_DAY:
+        return f"günlük limit doldu ({MAX_PER_DAY})"
+    return None
+
+
+def deliver_due(
+    send_fn: Callable[[str, str], None],
+    now_fn: Callable[[], datetime] = lambda: datetime.now(TZ),
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> list[str]:
+    """Şu an gönderilmesi gereken mesajları yollar. Gönderilen telefonları döndürür."""
+    try:
+        contacts = load_contacts()
+    except ConfigError as e:
+        log.error("contacts.csv hatalı, HİÇBİR mesaj gönderilmedi: %s", e)
+        return []
+
+    allowed = {c.phone for c in contacts}
+    sent: list[str] = []
+    for contact in contacts:
+        if check_sendable(contact, now_fn(), load_state()) is not None:
+            continue
+        if sent:
+            sleep_fn(random.uniform(*DELAY_BETWEEN_MESSAGES))
+        now = now_fn()  # bekleme sonrası (gece yarısı dahil) yeniden doğrula
+        reason = check_sendable(contact, now, load_state())
+        if reason is not None:
+            log.warning("Atlandı (son kontrol): %s - %s", contact.name, reason)
+            continue
+        if contact.phone not in allowed:  # savunma amaçlı; normalde asla tetiklenmez
+            log.error("Listede olmayan numara engellendi: %s", contact.phone)
+            continue
+
+        record_attempt(contact.phone, now)  # gönderimden ÖNCE kaydet
+        try:
+            send_fn(contact.phone, build_message(contact))
+        except Exception:
+            log.exception("Gönderilemedi: %s (%s)", contact.name, contact.phone)
+            continue
+        mark_sent(contact.phone, now)
+        sent.append(contact.phone)
+        log.info("GÖNDERİLDİ: %s (%s) tarih=%s", contact.name, contact.phone, now.isoformat())
+    return sent
+
+
+# ---------- WhatsApp ----------
+
+def run_bot() -> None:
+    from neonize.client import NewClient
+    from neonize.events import ConnectedEv, DisconnectedEv
+    from neonize.utils import build_jid
+
+    client = NewClient(SESSION_DB)
+    started = threading.Event()
+
+    def send(phone: str, text: str) -> None:
+        client.send_message(build_jid(phone), text)
+
+    def scheduler() -> None:
+        while True:
+            try:
+                deliver_due(send)
+            except Exception:
+                log.exception("Zamanlayıcı hatası")
+            time.sleep(CHECK_INTERVAL)
+
+    @client.event(ConnectedEv)
+    def on_connected(_: NewClient, __: ConnectedEv) -> None:
+        log.info("WhatsApp'a bağlandı.")
+        if not started.is_set():
+            started.set()
+            threading.Thread(target=scheduler, daemon=True).start()
+
+    @client.event(DisconnectedEv)
+    def on_disconnected(_: NewClient, __: DisconnectedEv) -> None:
+        log.warning("Bağlantı koptu, kütüphane yeniden bağlanmayı deneyecek.")
+
+    client.connect()  # engelleyici; ilk çalıştırmada terminalde QR basar
+
+
+def send_test(phone: str, text: str) -> None:
+    from neonize.client import NewClient
+    from neonize.events import ConnectedEv
+    from neonize.utils import build_jid
+
+    phone = normalize_phone(phone)
+    try:
+        listed = {c.phone for c in load_contacts()}
+    except ConfigError:
+        listed = set()
+    if phone in listed:
+        sys.exit(f"REDDEDİLDİ: {phone} contacts.csv listesinde. --test yalnızca listede olmayan numaralar içindir.")
+
+    client = NewClient(SESSION_DB)
+
+    @client.event(ConnectedEv)
+    def on_connected(c: NewClient, _: ConnectedEv) -> None:
+        c.send_message(build_jid(phone), text)
+        log.info("Test mesajı gönderildi (%s), kapanıyor.", phone)
+        time.sleep(3)
+        os._exit(0)  # client.connect() engelleyici olduğu için süreci doğrudan bitiriyoruz
+
+    client.connect()
+
+
+# ---------- Komut satırı ----------
+
+def dry_run(now: datetime) -> None:
+    contacts = load_contacts()
+    state = load_state()
+    print(f"Zaman: {now:%Y-%m-%d %H:%M} ({TZ.key}) | Listede {len(contacts)} kişi var\n")
+    will_send = 0
+    for c in contacts:
+        reason = check_sendable(c, now, state)
+        if reason is None:
+            will_send += 1
+            print(f"  GÖNDERİLİR  {c.name} ({c.phone}): {build_message(c)}")
+        else:
+            print(f"  -           {c.name:<15} {c.day:02d}-{c.month:02d}  {reason}")
+    print(f"\nToplam gönderilecek: {will_send}")
+
+
+def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[logging.StreamHandler(), logging.FileHandler(LOG_FILE, encoding="utf-8")],
+    )
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true", help="hiçbir şey göndermeden kontrol et")
+    ap.add_argument("--as-of", metavar="'YYYY-MM-DD HH:MM'", help="--dry-run için sahte zaman")
+    ap.add_argument("--test", nargs=2, metavar=("TELEFON", "MESAJ"))
+    args = ap.parse_args()
+
+    try:
+        if args.dry_run:
+            now = datetime.now(TZ)
+            if args.as_of:
+                now = datetime.strptime(args.as_of, "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+            dry_run(now)
+        elif args.test:
+            send_test(*args.test)
+        else:
+            contacts = load_contacts()  # hatalıysa başlamadan dur
+            log.info("%d kişi yüklendi. Gönderim: doğum günü olan takvim günü boyunca (00:00-23:59).", len(contacts))
+            run_bot()
+    except ConfigError as e:
+        sys.exit(f"contacts.csv HATASI: {e}")
+
+
+if __name__ == "__main__":
+    main()

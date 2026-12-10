@@ -1,0 +1,101 @@
+# WhatsApp Doğum Günü Botu
+
+Her gün 09:00'dan (Europe/Istanbul) sonra, `contacts.csv` içinde bugün doğum günü olanlara WhatsApp mesajı atar.
+Aynı kişiye yılda bir kez gider (`sent.json`). Bot o saatte kapalıysa, açıldığında aynı gün içinde gönderir.
+Kod Windows ve Linux'ta aynen çalışır. Yalnızca kurulum/çalıştırma adımları farklıdır.
+
+## contacts.csv (kişi listesi + kişiye özel mesaj)
+
+```
+name,phone,birthday,message
+Ahmet,905551112233,15-03,
+Ayşe,905554445566,05-11,"Canım {name}, iyi ki doğdun! Seni çok seviyorum 🎂❤️"
+```
+
+- `birthday`: `GG-AA` (veya `GG-AA-YYYY`). `phone`: ülke koduyla, `+` olmadan.
+- `message` (isteğe bağlı): O kişiye özel mesaj. `{name}` yerine isim gelir. **Boş bırakılırsa** `bot.py` içindeki genel mesajlardan biri rastgele seçilir.
+  Mesajda virgül varsa tamamını çift tırnak içine al. Başka `{...}` yer tutucusu kullanma.
+- Excel'de düzenleyebilirsin. Türkçe Excel'in `;` ayracını da tanır. Kaydederken "CSV UTF-8" seç.
+- Dosya her kontrolde yeniden okunur, bot çalışırken değişiklik yapabilirsin. Yine de bir hata varsa o an **hiçbir mesaj gitmez** ve `bot.log` dosyasına yazılır.
+- Örnek için [contacts.example.csv](contacts.example.csv).
+
+## Güvenlik sistemi
+
+Bot, listedeki hiç kimseye doğum günü dışında bir günde mesaj atamaz:
+
+| Kural                                                                                               | Ne sağlar                                                                     |
+| --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Sadece `contacts.csv` içindekilere ve sadece kendi doğum günlerinde                                 | Başka numaraya/güne mesaj gitmez                                              |
+| Gönderim penceresi 00:00-23:59, yani doğum günü olan takvim günü boyunca (`SEND_FROM`/`SEND_UNTIL`) | İstersen `bot.py`'den daraltabilirsin. Daraltırsan kaçırılan mesaj ertelenmez |
+| Kaçırılan gün **ertesi güne ertelenmez**                                                            | Bot o gün kapalıysa o yıl o kişiye mesaj gitmez, `bot.log`'a yazılır          |
+| Her gönderimden hemen önce tarih yeniden doğrulanır                                                 | Gece yarısı geçilse bile yanlış güne mesaj gitmez                             |
+| Yılda bir kez, deneme gönderimden **önce** kaydedilir (`sent.json`)                                 | Çökme/yeniden başlatma çift mesaj üretmez                                     |
+| Hata olursa en fazla 3 deneme, aralarında 10 dk                                                     | Sonsuz tekrar yok                                                             |
+| Günde en fazla 5 mesaj (`MAX_PER_DAY`)                                                              | Hatalı listede toplu mesajı önler                                             |
+| Liste hatalıysa (kötü telefon/tarih, tekrar eden numara, bozuk mesaj) hiçbir şey gitmez             | Sessiz hata yok                                                               |
+| `--test` listedeki numaralara mesaj atmayı reddeder                                                 | Test sırasında yanlışlıkla kutlama gitmez                                     |
+
+Her gönderim `bot.log` dosyasına tarih-saatle yazılır.
+
+### Güvenli deneme araçları
+
+```bat
+run.bat --dry-run                              :: hiçbir şey göndermeden ne olacağını gösterir
+run.bat --dry-run --as-of "2026-03-15 10:00"   :: o tarih/saatte ne olurdu?
+python -m unittest -v                          :: güvenlik kurallarının otomatik testleri (14 test)
+```
+
+---
+
+## 1) Windows'ta test (şu an)
+
+Gereksinim: Python 3.10+ (kurulumda "Add python.exe to PATH" işaretli olmalı).
+
+```bat
+setup.bat                                       :: bir kez: venv + paketler
+run.bat --dry-run                               :: bugün kime mesaj gidecek? (WhatsApp'a bağlanmaz)
+run.bat --test 905XXXXXXXXX "Merhaba, deneme"   :: listede OLMAYAN bir numaraya test. İlk seferde QR çıkar
+run.bat                                         :: botu çalıştırır (pencere açık kaldığı sürece çalışır)
+```
+
+- QR kodu **Windows Terminal** veya yeni PowerShell/CMD penceresinde okunur. Telefonda WhatsApp → Bağlı Cihazlar → Cihaz Bağla.
+  Karakterler bozuk çıkarsa pencereyi büyüt ya da Windows Terminal kullan.
+- Bağlantı kurulunca `session.sqlite3` oluşur, sonraki çalıştırmalarda QR gerekmez.
+- Gerçek gönderimi denemek için `contacts.csv` içine kendi numaranı ve bugünün tarihini yazıp `run.bat` çalıştır.
+  Tekrar denemek için `sent.json` dosyasını sil.
+- Bilgisayar kapalıysa/uykudaysa bot çalışmaz. Test aşamasında sorun değil.
+
+## 2) Ubuntu VDS'e taşıma
+
+```bash
+sudo apt update && sudo apt install -y python3 python3-venv python3-pip
+sudo useradd -r -m botuser
+sudo mkdir -p /opt/whatsapp-birthday-bot && sudo chown botuser: /opt/whatsapp-birthday-bot
+# Windows'tan şu dosyaları kopyala (scp/WinSCP): bot.py test_bot.py contacts.csv requirements.txt birthday-bot.service
+#   (.venv ve session.sqlite3'ü KOPYALAMA)
+cd /opt/whatsapp-birthday-bot
+sudo -u botuser python3 -m venv .venv
+sudo -u botuser .venv/bin/pip install -r requirements.txt
+
+# QR'ı VDS'te yeniden okut (SSH terminalinde çıkar)
+sudo -u botuser .venv/bin/python bot.py --dry-run
+sudo -u botuser .venv/bin/python bot.py --test 905XXXXXXXXX "VDS testi"     # QR -> okut -> test mesajı gelir, program kendiliğinden kapanır
+
+sudo cp birthday-bot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now birthday-bot
+journalctl -u birthday-bot -f
+```
+
+### Taşırken dikkat
+
+- **Aynı WhatsApp oturumu iki yerde aynı anda çalışmasın.** VDS'e geçmeden önce Windows'taki botu kapat.
+  Ardından telefonda Bağlı Cihazlar'dan Windows oturumunu silip VDS'te yeni QR okut.
+- Yılın içinde taşıyorsan, bu yıl mesaj gitmiş kişilerin tekrar gitmemesi için `sent.json` dosyasını da VDS'e kopyalayabilirsin.
+- VDS saat dilimi önemli değil, bot saati kendisi `Europe/Istanbul` olarak hesaplar.
+
+## Notlar
+
+- `session.sqlite3` hesabına erişim sağlar, kimseyle paylaşma.
+- Mesaj metinleri ve gönderim saati [bot.py](bot.py) başındaki ayarlardadır.
+- Gayriresmî kütüphane kullanılır. Yılda ~20 mesajda risk çok düşüktür ama sıfır değildir.
