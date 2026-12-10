@@ -5,3 +5,6 @@ sent.tmp
 bot.log
 pip*.log
 __pycache__/
+contacts.csv
+birthdays.db*
+sent.json.bak

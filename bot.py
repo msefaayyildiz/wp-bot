@@ -5,17 +5,27 @@ Kullanım:
     python bot.py --dry-run    # WhatsApp'a bağlanmadan kontrol eder, hiçbir şey göndermez
     python bot.py --dry-run --as-of "2026-03-15 10:00"   # belirli bir tarih/saatte ne olurdu?
     python bot.py --test 905XXXXXXXXX "Merhaba"          # listede OLMAYAN bir numaraya test mesajı
+    python bot.py --import-csv [contacts.csv]            # kişi listesini veritabanına aktarır (listeyi eşitler)
+    python bot.py --migrate-json [sent.json]             # eski gönderim kayıtlarını veritabanına bir kez aktarır
+    python bot.py --list                                 # veritabanındaki aktif kişiler
+    python bot.py --history 2026                         # o yılın gönderim/deneme kayıtları
+
+Veriler birthdays.db (sqlite3) içinde tutulur. contacts.csv yalnızca düzenleme içindir: değişiklikten sonra
+--import-csv çalıştırılır.
 
 GÜVENLİK KURALLARI (hepsi kodda zorunlu):
-  1. Mesaj yalnızca contacts.csv içindeki kişilere ve yalnızca o kişinin doğum günü olan takvim günü gider.
+  1. Mesaj yalnızca veritabanındaki aktif kişilere ve yalnızca o kişinin doğum günü olan takvim günü gider.
   2. Gönderim penceresi SEND_FROM..SEND_UNTIL arasıdır (şu an 00:00-23:59, yani tüm gün). Pencere daraltılırsa
      kaçırılan mesaj ertelenmez, o yıl atlanır.
   3. Her göndermeden hemen önce tarih/saat yeniden kontrol edilir (gece yarısı geçilse bile yanlış güne mesaj gitmez).
   4. Aynı kişiye yılda bir kez gider. Deneme gönderimden ÖNCE kaydedilir (çökme olsa bile çift mesaj olmaz).
+     Veritabanında (telefon, yıl) çifti için tek kayıt olabilir; gönderilmiş kayıt bir daha değiştirilmez.
   5. Hatalı denemeler en fazla MAX_ATTEMPTS kez, RETRY_AFTER aralıkla tekrarlanır.
   6. Günde en fazla MAX_PER_DAY mesaj gider.
-  7. contacts.csv hatalıysa (kötü telefon/tarih, tekrar eden numara, bozuk mesaj) HİÇBİR mesaj gitmez.
+  7. contacts.csv hatalıysa (kötü telefon/tarih, tekrar eden numara, bozuk mesaj) içe aktarma tümden reddedilir,
+     veritabanındaki eski liste aynen kalır.
   8. --test, listedeki numaralara mesaj atmayı reddeder.
+  9. sent.json henüz aktarılmamışsa bot başlamaz (eski kayıtlar kaybolup çift mesaj gitmesin diye).
 """
 from __future__ import annotations
 
@@ -25,9 +35,11 @@ import json
 import logging
 import os
 import random
+import sqlite3
 import sys
 import threading
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -36,7 +48,8 @@ from zoneinfo import ZoneInfo
 
 BASE = Path(__file__).parent
 CONTACTS_FILE = BASE / "contacts.csv"
-STATE_FILE = BASE / "sent.json"
+STATE_FILE = BASE / "sent.json"       # eski biçim; yalnızca --migrate-json okur
+DB_FILE = BASE / "birthdays.db"
 LOG_FILE = BASE / "bot.log"
 SESSION_DB = str(BASE / "session.sqlite3")
 
@@ -99,7 +112,8 @@ def check_template(template: str, name: str) -> None:
         ) from None
 
 
-def load_contacts(path: Path | None = None) -> list[Contact]:
+def parse_contacts_csv(path: Path | None = None) -> list[Contact]:
+    """contacts.csv'yi okur ve doğrular. Tek bir hata varsa ConfigError (hiçbir satır kabul edilmez)."""
     path = path or CONTACTS_FILE
     try:
         text = path.read_text(encoding="utf-8-sig")
@@ -154,12 +168,63 @@ def build_message(contact: Contact) -> str:
     return template.format(name=contact.name)
 
 
-# ---------- Durum kaydı (kim, ne zaman, kaç kez denendi) ----------
+# ---------- Veritabanı (birthdays.db) ----------
 
-def load_state() -> dict:
-    if not STATE_FILE.exists():
-        return {}
-    raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS contacts (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT    NOT NULL CHECK (length(trim(name)) > 0),
+    phone      TEXT    NOT NULL UNIQUE
+                       CHECK (length(phone) BETWEEN 11 AND 15 AND phone NOT GLOB '*[^0-9]*' AND phone NOT LIKE '0%'),
+    day        INTEGER NOT NULL CHECK (day BETWEEN 1 AND 31),
+    month      INTEGER NOT NULL CHECK (month BETWEEN 1 AND 12),
+    message    TEXT,
+    active     INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    created_at TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+-- (phone, year) birincil anahtar: aynı kişiye aynı yıl için ikinci kayıt açılamaz.
+CREATE TABLE IF NOT EXISTS deliveries (
+    phone        TEXT    NOT NULL,
+    year         INTEGER NOT NULL,
+    attempts     INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_attempt TEXT,
+    sent_at      TEXT,
+    PRIMARY KEY (phone, year)
+);
+"""
+
+
+def connect() -> sqlite3.Connection:
+    db = sqlite3.connect(DB_FILE, timeout=10)
+    db.execute("PRAGMA journal_mode=WAL")  # bot çalışırken --list/--history okuyabilsin
+    db.executescript(SCHEMA)
+    return db
+
+
+def load_contacts() -> list[Contact]:
+    with closing(connect()) as db:
+        rows = db.execute(
+            "SELECT name, phone, day, month, message FROM contacts WHERE active = 1 ORDER BY id"
+        ).fetchall()
+    return [Contact(*row) for row in rows]
+
+
+def import_csv(path: Path | None = None) -> int:
+    """CSV'yi doğrular, sonra listeyi tek transaction'da eşitler: CSV'de olmayan kişi pasif olur."""
+    contacts = parse_contacts_csv(path)  # hata varsa burada durur, veritabanına dokunulmaz
+    with closing(connect()) as db, db:
+        db.execute("UPDATE contacts SET active = 0")
+        db.executemany(
+            """INSERT INTO contacts (name, phone, day, month, message) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(phone) DO UPDATE SET name = excluded.name, day = excluded.day,
+                   month = excluded.month, message = excluded.message, active = 1""",
+            [(c.name, c.phone, c.day, c.month, c.message) for c in contacts],
+        )
+    return len(contacts)
+
+
+def read_state_json(path: Path) -> dict:
+    raw = json.loads(path.read_text(encoding="utf-8"))
     state: dict = {}
     for year, value in raw.items():
         if isinstance(value, list):  # eski biçim: {"2026": ["905..."]}
@@ -169,24 +234,65 @@ def load_state() -> dict:
     return state
 
 
-def save_state(state: dict) -> None:
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, STATE_FILE)
+def migrate_json(path: Path | None = None) -> int:
+    """sent.json kayıtlarını veritabanına aktarır, dosyayı .bak olarak saklar. Var olan kayıtlar korunur."""
+    path = path or STATE_FILE
+    try:
+        rows = [
+            (phone, int(year), e.get("attempts", 1), e.get("last_attempt"), e.get("sent_at"))
+            for year, entries in read_state_json(path).items()
+            for phone, e in entries.items()
+        ]
+    except (OSError, ValueError, AttributeError) as e:
+        raise ConfigError(f"{path.name} okunamadı: {e}") from None
+    with closing(connect()) as db, db:
+        db.executemany(
+            """INSERT INTO deliveries (phone, year, attempts, last_attempt, sent_at) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(phone, year) DO UPDATE SET
+                   attempts = max(attempts, excluded.attempts),
+                   last_attempt = coalesce(last_attempt, excluded.last_attempt),
+                   sent_at = coalesce(sent_at, excluded.sent_at)""",
+            rows,
+        )
+    os.replace(path, path.with_name(path.name + ".bak"))
+    return len(rows)
+
+
+def ensure_ready() -> None:
+    """Bot başlamadan önce: eski sent.json aktarılmadan çalışmak çift mesaja yol açar."""
+    if STATE_FILE.exists():
+        raise ConfigError(f"{STATE_FILE.name} henüz aktarılmadı. Önce: python bot.py --migrate-json")
+
+
+# ---------- Durum kaydı (kim, ne zaman, kaç kez denendi) ----------
+
+def load_state() -> dict:
+    """{"2026": {"905...": {"attempts", "last_attempt", "sent_at"}}} biçiminde döner."""
+    with closing(connect()) as db:
+        rows = db.execute("SELECT phone, year, attempts, last_attempt, sent_at FROM deliveries").fetchall()
+    state: dict = {}
+    for phone, year, attempts, last_attempt, sent_at in rows:
+        state.setdefault(str(year), {})[phone] = {
+            "attempts": attempts, "last_attempt": last_attempt, "sent_at": sent_at,
+        }
+    return state
 
 
 def record_attempt(phone: str, now: datetime) -> None:
-    state = load_state()
-    entry = state.setdefault(str(now.year), {}).setdefault(phone, {"attempts": 0, "sent_at": None})
-    entry["attempts"] += 1
-    entry["last_attempt"] = now.isoformat()
-    save_state(state)
+    with closing(connect()) as db, db:
+        db.execute(
+            """INSERT INTO deliveries (phone, year, attempts, last_attempt) VALUES (?, ?, 1, ?)
+               ON CONFLICT(phone, year) DO UPDATE SET attempts = attempts + 1, last_attempt = excluded.last_attempt""",
+            (phone, now.year, now.isoformat()),
+        )
 
 
 def mark_sent(phone: str, now: datetime) -> None:
-    state = load_state()
-    state[str(now.year)][phone]["sent_at"] = now.isoformat()
-    save_state(state)
+    with closing(connect()) as db, db:
+        db.execute(
+            "UPDATE deliveries SET sent_at = ? WHERE phone = ? AND year = ? AND sent_at IS NULL",
+            (now.isoformat(), phone, now.year),
+        )
 
 
 def sent_on(state: dict, day: date) -> int:
@@ -225,12 +331,7 @@ def deliver_due(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[str]:
     """Şu an gönderilmesi gereken mesajları yollar. Gönderilen telefonları döndürür."""
-    try:
-        contacts = load_contacts()
-    except ConfigError as e:
-        log.error("contacts.csv hatalı, HİÇBİR mesaj gönderilmedi: %s", e)
-        return []
-
+    contacts = load_contacts()
     allowed = {c.phone for c in contacts}
     sent: list[str] = []
     for contact in contacts:
@@ -300,12 +401,8 @@ def send_test(phone: str, text: str) -> None:
     from neonize.utils import build_jid
 
     phone = normalize_phone(phone)
-    try:
-        listed = {c.phone for c in load_contacts()}
-    except ConfigError:
-        listed = set()
-    if phone in listed:
-        sys.exit(f"REDDEDİLDİ: {phone} contacts.csv listesinde. --test yalnızca listede olmayan numaralar içindir.")
+    if phone in {c.phone for c in load_contacts()}:
+        sys.exit(f"REDDEDİLDİ: {phone} kişi listesinde. --test yalnızca listede olmayan numaralar içindir.")
 
     client = NewClient(SESSION_DB)
 
@@ -336,6 +433,22 @@ def dry_run(now: datetime) -> None:
     print(f"\nToplam gönderilecek: {will_send}")
 
 
+def print_contacts() -> None:
+    contacts = load_contacts()
+    for c in contacts:
+        print(f"  {c.name:<20} {c.phone:<16} {c.day:02d}-{c.month:02d}  {'özel mesaj' if c.message else ''}")
+    print(f"\nAktif kişi: {len(contacts)}")
+
+
+def print_history(year: int) -> None:
+    entries = load_state().get(str(year), {})
+    names = {c.phone: c.name for c in load_contacts()}
+    for phone, e in sorted(entries.items()):
+        status = f"gönderildi {e['sent_at']}" if e["sent_at"] else f"gönderilemedi, son deneme {e['last_attempt']}"
+        print(f"  {names.get(phone, '(listede yok)'):<20} {phone:<16} deneme={e['attempts']}  {status}")
+    print(f"\n{year} yılında kayıt: {len(entries)}")
+
+
 def main() -> None:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -349,10 +462,27 @@ def main() -> None:
     ap.add_argument("--dry-run", action="store_true", help="hiçbir şey göndermeden kontrol et")
     ap.add_argument("--as-of", metavar="'YYYY-MM-DD HH:MM'", help="--dry-run için sahte zaman")
     ap.add_argument("--test", nargs=2, metavar=("TELEFON", "MESAJ"))
+    ap.add_argument("--import-csv", nargs="?", const=str(CONTACTS_FILE), metavar="CSV",
+                    help="kişi listesini veritabanına aktar")
+    ap.add_argument("--migrate-json", nargs="?", const=str(STATE_FILE), metavar="JSON",
+                    help="eski sent.json kayıtlarını veritabanına aktar")
+    ap.add_argument("--list", action="store_true", help="aktif kişileri göster")
+    ap.add_argument("--history", type=int, metavar="YIL", help="o yılın gönderim kayıtlarını göster")
     args = ap.parse_args()
 
     try:
-        if args.dry_run:
+        if args.import_csv:
+            n = import_csv(Path(args.import_csv))
+            log.info("%d kişi veritabanına aktarıldı (listede olmayanlar pasif yapıldı).", n)
+        elif args.migrate_json:
+            n = migrate_json(Path(args.migrate_json))
+            log.info("%d gönderim kaydı veritabanına aktarıldı, dosya .bak olarak saklandı.", n)
+        elif args.list:
+            print_contacts()
+        elif args.history:
+            print_history(args.history)
+        elif args.dry_run:
+            ensure_ready()
             now = datetime.now(TZ)
             if args.as_of:
                 now = datetime.strptime(args.as_of, "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
@@ -360,11 +490,14 @@ def main() -> None:
         elif args.test:
             send_test(*args.test)
         else:
-            contacts = load_contacts()  # hatalıysa başlamadan dur
+            ensure_ready()
+            contacts = load_contacts()
+            if not contacts:
+                raise ConfigError("Veritabanında aktif kişi yok. Önce: python bot.py --import-csv")
             log.info("%d kişi yüklendi. Gönderim: doğum günü olan takvim günü boyunca (00:00-23:59).", len(contacts))
             run_bot()
     except ConfigError as e:
-        sys.exit(f"contacts.csv HATASI: {e}")
+        sys.exit(f"HATA: {e}")
 
 
 if __name__ == "__main__":

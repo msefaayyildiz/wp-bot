@@ -1,6 +1,8 @@
 """Güvenlik kurallarının testleri: python -m unittest -v"""
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -18,7 +20,8 @@ class Base(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.contacts = self.tmp / "contacts.csv"
         self.state = self.tmp / "sent.json"
-        for name, value in (("CONTACTS_FILE", self.contacts), ("STATE_FILE", self.state)):
+        self.db = self.tmp / "birthdays.db"
+        for name, value in (("CONTACTS_FILE", self.contacts), ("STATE_FILE", self.state), ("DB_FILE", self.db)):
             p = mock.patch.object(bot, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -26,16 +29,21 @@ class Base(unittest.TestCase):
     def write(self, text):
         self.contacts.write_text(text, encoding="utf-8")
 
+    def load(self, text):
+        """CSV'yi yaz ve veritabanına aktar (kullanıcının --import-csv adımı)."""
+        self.write(text)
+        return bot.import_csv()
+
 
 class ContactParsing(Base):
     def test_valid_with_custom_message(self):
         self.write('name,phone,birthday,message\nAli,905551112233,15-03,"Canım {name}, iyi ki varsın!"\n')
-        (c,) = bot.load_contacts()
+        (c,) = bot.parse_contacts_csv()
         self.assertEqual(bot.build_message(c), "Canım Ali, iyi ki varsın!")
 
     def test_semicolon_excel_format(self):
         self.write("name;phone;birthday;message\nAli;905551112233;15-03;Selam {name}\n")
-        self.assertEqual(bot.load_contacts()[0].message, "Selam {name}")
+        self.assertEqual(bot.parse_contacts_csv()[0].message, "Selam {name}")
 
     def test_bad_inputs_rejected(self):
         bad = [
@@ -49,7 +57,7 @@ class ContactParsing(Base):
         for text in bad:
             self.write(text)
             with self.assertRaises(ConfigError, msg=text):
-                bot.load_contacts()
+                bot.parse_contacts_csv()
 
 
 class SafetyGate(Base):
@@ -86,19 +94,20 @@ class Delivery(Base):
         return phones, sent
 
     def test_sends_only_to_todays_birthdays_once(self):
-        self.write("name,phone,birthday\nAli,905551112233,15-03\nVeli,905554445566,16-03\n")
+        self.load("name,phone,birthday\nAli,905551112233,15-03\nVeli,905554445566,16-03\n")
         phones, _ = self.run_at(at(2026, 3, 15))
         self.assertEqual(phones, ["905551112233"])
         phones, _ = self.run_at(at(2026, 3, 15, 12))   # aynı gün tekrar: gitmemeli
         self.assertEqual(phones, [])
 
     def test_nothing_sent_when_csv_invalid(self):
-        self.write("name,phone,birthday\nAli,905551112233,15-03\nVeli,123,16-03\n")
+        with self.assertRaises(ConfigError):
+            self.load("name,phone,birthday\nAli,905551112233,15-03\nVeli,123,16-03\n")
         phones, _ = self.run_at(at(2026, 3, 15))
         self.assertEqual(phones, [])
 
     def test_failed_send_retries_limited(self):
-        self.write("name,phone,birthday\nAli,905551112233,15-03\n")
+        self.load("name,phone,birthday\nAli,905551112233,15-03\n")
 
         def boom(p, t):
             raise RuntimeError("ağ hatası")
@@ -111,7 +120,7 @@ class Delivery(Base):
         self.assertIsNone(entry["sent_at"])
 
     def test_retry_waits(self):
-        self.write("name,phone,birthday\nAli,905551112233,15-03\n")
+        self.load("name,phone,birthday\nAli,905551112233,15-03\n")
         calls = []
 
         def boom(p, t):
@@ -123,7 +132,7 @@ class Delivery(Base):
         self.assertEqual(len(calls), 1)
 
     def test_midnight_crossing_blocks_second_message(self):
-        self.write("name,phone,birthday\nAli,905551112233,15-03\nVeli,905554445566,15-03\n")
+        self.load("name,phone,birthday\nAli,905551112233,15-03\nVeli,905554445566,15-03\n")
         # çağrı sırası: Ali ön kontrol, Ali son kontrol, Veli ön kontrol (hepsi 20:59), Veli son kontrol (bekleme sonrası: gece yarısı)
         times = iter([at(2026, 3, 15, 20, 59)] * 3 + [at(2026, 3, 16, 0, 5)] * 20)
         sent = []
@@ -132,21 +141,84 @@ class Delivery(Base):
 
     def test_daily_cap(self):
         rows = "".join(f"K{i},9055511122{i:02d},15-03\n" for i in range(10))
-        self.write("name,phone,birthday\n" + rows)
+        self.load("name,phone,birthday\n" + rows)
         phones, _ = self.run_at(at(2026, 3, 15))
         self.assertEqual(len(phones), bot.MAX_PER_DAY)
 
     def test_old_state_format_is_respected(self):
-        self.write("name,phone,birthday\nAli,905551112233,15-03\n")
+        self.load("name,phone,birthday\nAli,905551112233,15-03\n")
         self.state.write_text('{"2026": ["905551112233"]}', encoding="utf-8")
+        self.assertEqual(bot.migrate_json(), 1)
         phones, _ = self.run_at(at(2026, 3, 15))
         self.assertEqual(phones, [])
 
     def test_next_year_sends_again(self):
-        self.write("name,phone,birthday\nAli,905551112233,15-03\n")
+        self.load("name,phone,birthday\nAli,905551112233,15-03\n")
         self.run_at(at(2026, 3, 15))
         phones, _ = self.run_at(at(2027, 3, 15))
         self.assertEqual(phones, ["905551112233"])
+
+
+class Database(Base):
+    def test_bad_import_keeps_previous_list(self):
+        self.load("name,phone,birthday\nAli,905551112233,15-03\n")
+        with self.assertRaises(ConfigError):
+            self.load("name,phone,birthday\nVeli,905554445566,16-03\nBozuk,123,17-03\n")
+        self.assertEqual([c.name for c in bot.load_contacts()], ["Ali"])
+
+    def test_removed_contact_gets_no_message(self):
+        self.load("name,phone,birthday\nAli,905551112233,15-03\nVeli,905554445566,16-03\n")
+        self.load("name,phone,birthday\nVeli,905554445566,16-03\n")   # Ali listeden çıkarıldı
+        self.assertEqual(bot.deliver_due(lambda p, t: None, now_fn=lambda: at(2026, 3, 15)), [])
+
+    def test_reimport_updates_existing_contact(self):
+        self.load("name,phone,birthday\nAli,905551112233,15-03\n")
+        self.load("name,phone,birthday\nAli Can,905551112233,20-04\n")
+        (c,) = bot.load_contacts()
+        self.assertEqual((c.name, c.day, c.month), ("Ali Can", 20, 4))
+
+    def test_db_blocks_second_row_for_same_person_and_year(self):
+        bot.record_attempt("905551112233", at(2026, 3, 15))
+        with closing(bot.connect()) as db, self.assertRaises(sqlite3.IntegrityError):
+            db.execute("INSERT INTO deliveries (phone, year) VALUES ('905551112233', 2026)")
+
+    def test_db_rejects_invalid_contact(self):
+        with closing(bot.connect()) as db:
+            for phone, day in (("05551112233", 1), ("90555abc2233", 1), ("905551112233", 32)):
+                with self.assertRaises(sqlite3.IntegrityError, msg=phone):
+                    db.execute("INSERT INTO contacts (name, phone, day, month) VALUES ('X', ?, ?, 1)", (phone, day))
+
+    def test_sent_record_is_never_overwritten(self):
+        first = at(2026, 3, 15, 10)
+        bot.record_attempt("905551112233", first)
+        bot.mark_sent("905551112233", first)
+        bot.mark_sent("905551112233", at(2026, 3, 15, 11))
+        self.assertEqual(bot.load_state()["2026"]["905551112233"]["sent_at"], first.isoformat())
+
+    def test_bot_refuses_to_start_until_json_migrated(self):
+        self.state.write_text(
+            '{"2026": {"905551112233": {"attempts": 1, "sent_at": "2026-03-15T10:00:00+03:00"}}}', encoding="utf-8"
+        )
+        with self.assertRaises(ConfigError):
+            bot.ensure_ready()
+        bot.migrate_json()
+        bot.ensure_ready()
+        self.assertFalse(self.state.exists())
+        self.assertTrue((self.tmp / "sent.json.bak").exists())
+        self.assertTrue(bot.load_state()["2026"]["905551112233"]["sent_at"])
+
+    def test_migration_does_not_erase_newer_send(self):
+        bot.record_attempt("905551112233", at(2026, 3, 15))
+        bot.mark_sent("905551112233", at(2026, 3, 15))
+        self.state.write_text('{"2026": {"905551112233": {"attempts": 1, "sent_at": null}}}', encoding="utf-8")
+        bot.migrate_json()
+        self.assertTrue(bot.load_state()["2026"]["905551112233"]["sent_at"])
+
+    def test_broken_json_is_rejected(self):
+        self.state.write_text("{bozuk", encoding="utf-8")
+        with self.assertRaises(ConfigError):
+            bot.migrate_json()
+        self.assertTrue(self.state.exists())   # dosya yerinde kalır
 
 
 if __name__ == "__main__":
