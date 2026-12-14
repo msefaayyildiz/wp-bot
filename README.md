@@ -1,4 +1,4 @@
-# WhatsApp Doğum Günü Botu
+# WP Bot: WhatsApp Doğum Günü Botu
 
 Doğum günü olan kişiye, o takvim günü boyunca (00:00-23:59, Europe/Istanbul) WhatsApp mesajı atar.
 Kişiler ve gönderim kayıtları `birthdays.db` (sqlite3) veritabanında tutulur. Aynı kişiye yılda bir kez gider.
@@ -14,13 +14,22 @@ Ayşe,905554445566,05-11,"Canım {name}, iyi ki doğdun! Seni çok seviyorum �
 ```
 
 - `birthday`: `GG-AA` (veya `GG-AA-YYYY`). `phone`: ülke koduyla, `+` olmadan.
-- `message` (isteğe bağlı): O kişiye özel mesaj. `{name}` yerine isim gelir. **Boş bırakılırsa** `bot.py` içindeki genel mesajlardan biri rastgele seçilir.
+- `message` (isteğe bağlı): O kişiye özel mesaj. `{name}` yerine isim gelir. **Boş bırakılırsa** [mesajlar.txt](mesajlar.txt) içindeki hazır mesajlardan biri rastgele seçilir.
   Mesajda virgül varsa tamamını çift tırnak içine al. Başka `{...}` yer tutucusu kullanma.
 - Excel'de düzenleyebilirsin. Türkçe Excel'in `;` ayracını da tanır. Kaydederken "CSV UTF-8" seç.
 - Dosyayı düzenledikten sonra veritabanına aktar: `run.bat --import-csv`. Bot çalışırken de yapılabilir.
   Aktarma listeyi eşitler: CSV'de olmayan kişi pasif olur ve ona mesaj gitmez.
 - Dosyada tek bir hata varsa aktarma **tümden reddedilir** ve veritabanındaki eski liste aynen kalır.
 - Örnek için [contacts.example.csv](contacts.example.csv).
+
+## mesajlar.txt (hazır mesajlar)
+
+Kişiye özel mesajı olmayanlara bu dosyadaki mesajlardan biri rastgele gider. Not Defteri ile açılıp düzenlenir.
+
+- Her satır bir mesajdır. `{name}` yerine kişinin adı gelir; başka `{...}` yer tutucusu kullanılmaz.
+- Boş satırlar ve `#` ile başlayan açıklama satırları dikkate alınmaz. Dosya UTF-8 olarak kaydedilir.
+- Değişiklik hemen geçerli olur, botu yeniden başlatmak gerekmez. Kontrol için: `run.bat --dry-run --as-of "2026-03-15 10:00"`.
+- Dosya boşsa ya da hatalı yer tutucu varsa bot başlamaz ve hatalı satırın numarasını söyler.
 
 ## Veritabanı (birthdays.db)
 
@@ -65,24 +74,24 @@ Bot, listedeki hiç kimseye doğum günü dışında bir günde mesaj atamaz:
 | `sent.json` aktarılmadan bot başlamaz                                                               | Eski kayıtlar kaybolup çift mesaj gitmez                                      |
 | `--test` listedeki numaralara mesaj atmayı reddeder                                                 | Test sırasında yanlışlıkla kutlama gitmez                                     |
 
-Her gönderim `bot.log` dosyasına tarih-saatle yazılır.
+Her gönderim `bot.log` dosyasına tarih-saatle yazılır. Bot çalışırken terminalde yalnızca `GÖNDERİLDİ`, `Gönderilemedi` ve `401 logged out` satırları, QR kodu ve `HATA:` mesajları görünür. Kütüphanenin şifreleme uyarıları (`SessionCipher.go`, `Error decrypting message` vb.) gizlenir; botun kendi kayıtlarının tamamı `bot.log`'dadır. Bot beklenmedik şekilde durursa son gizlenen satırlar ekrana basılır.
 
 ### Güvenli deneme araçları
 
 ```bat
 run.bat --dry-run                              :: hiçbir şey göndermeden ne olacağını gösterir
 run.bat --dry-run --as-of "2026-03-15 10:00"   :: o tarih/saatte ne olurdu?
-python -m unittest -v                          :: güvenlik kurallarının otomatik testleri (23 test)
+python -m unittest -v                          :: güvenlik kurallarının otomatik testleri (27 test)
 ```
 
 ---
 
 ## 1) Windows'ta test (şu an)
 
-Gereksinim: Python 3.10+ (kurulumda "Add python.exe to PATH" işaretli olmalı).
+Gereksinim yok: bilgisayarda Python kurulu olması gerekmez. `setup.bat` Python 3.12'yi (python.org ekibinin NuGet'teki resmî paketi, ~15 MB) bot klasöründeki `python\` klasörüne indirir, parmak izini doğrular, sonra `.venv`'i kurar. Windows'a bir şey kurulmaz, PATH değişmez. Çift tıklayarak çalıştırılabilir; internet gerekir.
 
 ```bat
-setup.bat                                       :: bir kez: venv + paketler
+setup.bat                                       :: bir kez: Python + venv + paketler
 run.bat --import-csv                            :: kişi listesini veritabanına aktar
 run.bat --dry-run                               :: bugün kime mesaj gidecek? (WhatsApp'a bağlanmaz)
 run.bat --test 905XXXXXXXXX "Merhaba, deneme"   :: listede OLMAYAN bir numaraya test. İlk seferde QR çıkar
@@ -130,5 +139,5 @@ journalctl -u birthday-bot -f
 
 - `session.sqlite3` hesabına erişim sağlar, kimseyle paylaşma. Bu dosya neonize'ın oturumudur; botun verisi `birthdays.db`'dedir.
 - `contacts.csv` ve `birthdays.db` kişisel veri içerir, git'e eklenmez.
-- Mesaj metinleri ve gönderim saati [bot.py](bot.py) başındaki ayarlardadır.
+- Gönderim saati ve limitler [bot.py](bot.py) başındaki ayarlardadır.
 - Gayriresmî kütüphane kullanılır. Yılda ~20 mesajda risk çok düşüktür ama sıfır değildir.

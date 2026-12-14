@@ -8,3 +8,5 @@ __pycache__/
 contacts.csv
 birthdays.db*
 sent.json.bak
+python/
+python-download*

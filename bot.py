@@ -1,14 +1,14 @@
 """WhatsApp doğum günü botu.
 
 Kullanım:
-    python bot.py              # WhatsApp'a bağlanır (ilk seferde QR), servis gibi çalışır
-    python bot.py --dry-run    # WhatsApp'a bağlanmadan kontrol eder, hiçbir şey göndermez
+    python bot.py              # WhatsApp'a bağlanır (ilk seferde QR okutmak gerekir.), servis gibi çalışır.
+    python bot.py --dry-run    # WhatsApp'a bağlanmadan kontrol eder, hiçbir şey göndermez.
     python bot.py --dry-run --as-of "2026-03-15 10:00"   # belirli bir tarih/saatte ne olurdu?
-    python bot.py --test 905XXXXXXXXX "Merhaba"          # listede OLMAYAN bir numaraya test mesajı
-    python bot.py --import-csv [contacts.csv]            # kişi listesini veritabanına aktarır (listeyi eşitler)
-    python bot.py --migrate-json [sent.json]             # eski gönderim kayıtlarını veritabanına bir kez aktarır
-    python bot.py --list                                 # veritabanındaki aktif kişiler
-    python bot.py --history 2026                         # o yılın gönderim/deneme kayıtları
+    python bot.py --test 905XXXXXXXXX "Merhaba"          # listede OLMAYAN bir numaraya test mesajı göndermek için kullanılır.
+    python bot.py --import-csv [contacts.csv]            # kişi listesini veritabanına aktarır (listeyi eşitler).
+    python bot.py --migrate-json [sent.json]             # eski gönderim kayıtlarını veritabanına bir kez aktarır.
+    python bot.py --list                                 # veritabanındaki aktif kişileri listeler.
+    python bot.py --history 2026                         # o yılın gönderim/deneme kayıtlarını gösterir.
 
 Veriler birthdays.db (sqlite3) içinde tutulur. contacts.csv yalnızca düzenleme içindir: değişiklikten sonra
 --import-csv çalıştırılır.
@@ -26,6 +26,7 @@ GÜVENLİK KURALLARI (hepsi kodda zorunlu):
      veritabanındaki eski liste aynen kalır.
   8. --test, listedeki numaralara mesaj atmayı reddeder.
   9. sent.json henüz aktarılmamışsa bot başlamaz (eski kayıtlar kaybolup çift mesaj gitmesin diye).
+  10. mesajlar.txt (hazır mesajlar) boşsa ya da {name} dışında yer tutucu içeriyorsa bot başlamaz.
 """
 from __future__ import annotations
 
@@ -36,9 +37,11 @@ import logging
 import os
 import random
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -51,6 +54,7 @@ CONTACTS_FILE = BASE / "contacts.csv"
 STATE_FILE = BASE / "sent.json"       # eski biçim; yalnızca --migrate-json okur
 DB_FILE = BASE / "birthdays.db"
 LOG_FILE = BASE / "bot.log"
+MESSAGES_FILE = BASE / "mesajlar.txt"  # hazır mesajlar: kişiye özel mesaj yoksa biri rastgele seçilir
 SESSION_DB = str(BASE / "session.sqlite3")
 
 TZ = ZoneInfo("Europe/Istanbul")
@@ -62,14 +66,44 @@ RETRY_AFTER = timedelta(minutes=10)   # başarısız denemeler arası bekleme
 DELAY_BETWEEN_MESSAGES = (20, 60)     # saniye; art arda mesajlar arası rastgele bekleme
 CHECK_INTERVAL = 60                   # saniye; zamanlayıcı kontrol sıklığı
 
-# Kişiye özel mesaj yoksa bunlardan biri rastgele seçilir. {name} yerine isim gelir.
-MESSAGES = [
-    "İyi ki doğdun {name}! 🎂 Yeni yaşın sağlık, huzur ve mutluluk getirsin. 🎉",
-    "Doğum günün kutlu olsun {name}! 🎈 Nice mutlu yıllara! 🥳",
-    "{name}, yeni yaşın hayırlı olsun! 🎁 Dilediğin her şey gerçek olsun. 🎂",
-]
 
 log = logging.getLogger("birthday-bot")
+
+# Bot çalışırken terminalde yalnızca bunlar (ve QR kodu) görünür; bot.log her şeyi tutmaya devam eder.
+# neonize'ın Go tarafı bazı uyarıları Python logging'e uğramadan doğrudan ekrana yazdığı için
+# süzme, botu alt süreç olarak çalıştırıp çıktısını satır satır okuyarak yapılır.
+CONSOLE_KEYWORDS = ("GÖNDERİLDİ:", "Gönderilemedi:", "logged out", "HATA:")
+QR_CHARS = set("█▀▄ ")
+CHILD_ENV = "BIRTHDAY_BOT_CHILD"
+
+
+def show_on_console(line: str) -> bool:
+    text = line.rstrip("\r\n")
+    is_qr = bool(text.strip()) and set(text) <= QR_CHARS
+    return is_qr or any(k in text for k in CONSOLE_KEYWORDS)
+
+
+def run_filtered() -> int:
+    """Botu alt süreçte çalıştırır, çıktısından yalnızca önemli satırları terminale geçirir."""
+    env = {**os.environ, CHILD_ENV: "1", "PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1"}
+    proc = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+    )
+    hidden: deque[str] = deque(maxlen=30)
+    try:
+        for line in proc.stdout:
+            if show_on_console(line):
+                print(line, end="", flush=True)
+            else:
+                hidden.append(line)
+        code = proc.wait()
+    except KeyboardInterrupt:  # Ctrl+C konsoldaki alt sürece de gider
+        return proc.wait()
+    if code != 0:  # beklenmedik çöküşün nedeni gizlenmesin
+        print(f"Bot durdu (çıkış kodu {code}). Son gizlenen satırlar:\n" + "".join(hidden), end="", flush=True)
+    return code
 
 
 class ConfigError(Exception):
@@ -82,7 +116,7 @@ class Contact:
     phone: str
     day: int
     month: int
-    message: str | None = None   # None -> MESSAGES havuzundan rastgele
+    message: str | None = None   # None -> mesajlar.txt içinden rastgele
 
 
 # ---------- Kişi listesi ----------
@@ -163,8 +197,33 @@ def is_birthday(contact: Contact, today: date) -> bool:
     return (contact.day, contact.month) == (29, 2) and not leap and (today.day, today.month) == (28, 2)
 
 
+def load_messages(path: Path | None = None) -> list[str]:
+    """mesajlar.txt: her satır bir hazır mesaj. Boş satırlar ve # ile başlayanlar atlanır. Hatada ConfigError."""
+    path = path or MESSAGES_FILE
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as e:
+        raise ConfigError(f"{path.name} okunamadı: {e}") from None
+    messages = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            line.format(name="x")
+        except (KeyError, IndexError, ValueError) as e:
+            raise ConfigError(
+                f"{path.name} satır {lineno}: geçersiz yer tutucu ({e!r}). Sadece {{name}} kullanılabilir."
+            ) from None
+        messages.append(line)
+    if not messages:
+        raise ConfigError(f"{path.name} içinde hiç mesaj yok. Her satıra bir mesaj yazın.")
+    return messages
+
+
 def build_message(contact: Contact) -> str:
-    template = contact.message or random.choice(MESSAGES)
+    # Dosya her gönderimde okunur: değişiklik için botu yeniden başlatmak gerekmez.
+    template = contact.message or random.choice(load_messages())
     return template.format(name=contact.name)
 
 
@@ -262,6 +321,7 @@ def ensure_ready() -> None:
     """Bot başlamadan önce: eski sent.json aktarılmadan çalışmak çift mesaja yol açar."""
     if STATE_FILE.exists():
         raise ConfigError(f"{STATE_FILE.name} henüz aktarılmadı. Önce: python bot.py --migrate-json")
+    load_messages()  # hatalı mesajlar.txt bot başlarken yakalansın, doğum günü gelince değil
 
 
 # ---------- Durum kaydı (kim, ne zaman, kaç kez denendi) ----------
@@ -494,6 +554,8 @@ def main() -> None:
             contacts = load_contacts()
             if not contacts:
                 raise ConfigError("Veritabanında aktif kişi yok. Önce: python bot.py --import-csv")
+            if os.environ.get(CHILD_ENV) != "1":
+                sys.exit(run_filtered())
             log.info("%d kişi yüklendi. Gönderim: doğum günü olan takvim günü boyunca (00:00-23:59).", len(contacts))
             run_bot()
     except ConfigError as e:

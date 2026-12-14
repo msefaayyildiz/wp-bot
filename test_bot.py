@@ -221,5 +221,51 @@ class Database(Base):
         self.assertTrue(self.state.exists())   # dosya yerinde kalır
 
 
+class HazirMesajlar(unittest.TestCase):
+    def setUp(self):
+        self.file = Path(tempfile.mkdtemp()) / "mesajlar.txt"
+        for name, value in (("MESSAGES_FILE", self.file), ("STATE_FILE", self.file.with_name("sent.json"))):
+            p = mock.patch.object(bot, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_shipped_file_is_valid(self):
+        self.assertEqual(len(bot.load_messages(Path(bot.__file__).parent / "mesajlar.txt")), 3)
+
+    def test_comments_and_blank_lines_are_skipped(self):
+        self.file.write_text("# açıklama\n\n  İyi ki doğdun {name}! 🎂  \n", encoding="utf-8")
+        self.assertEqual(bot.load_messages(), ["İyi ki doğdun {name}! 🎂"])
+        self.assertEqual(bot.build_message(bot.Contact("Ayşe", "905554445566", 5, 11)), "İyi ki doğdun Ayşe! 🎂")
+
+    def test_bad_or_empty_file_stops_the_bot(self):
+        for text, expected in (("ok {name}\nmerhaba {isim}\n", "satır 2"), ("# sadece açıklama\n", "hiç mesaj yok")):
+            self.file.write_text(text, encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, expected):
+                bot.ensure_ready()
+        self.file.unlink()
+        with self.assertRaisesRegex(ConfigError, "okunamadı"):
+            bot.ensure_ready()
+
+
+class ConsoleFilter(unittest.TestCase):
+    def test_only_send_results_logout_and_qr_reach_terminal(self):
+        shown = [
+            "2026-12-12 10:00:00,000 INFO GÖNDERİLDİ: Ali (905551112233) tarih=2026-12-12\n",
+            "2026-12-12 10:00:00,000 ERROR Gönderilemedi: Ali (905551112233)\n",
+            "2026-12-12 10:00:00,000 INFO Got 401: logged out from another device connect failure\n",
+            "HATA: Veritabanında aktif kişi yok.\n",
+            "█▀▀▀▀▀█ ▄▀▄ █▀▀▀▀▀█\n",
+        ]
+        hidden = [
+            "2026-12-12 10:00:00,000 WARNING Error decrypting message 3EB0 from 1581@lid: no session found\n",
+            "[ERROR] 2026-12-12T10:25:45+03:00 SessionCipher.go:319 ▶  Unable to verify ciphertext mac\n",
+            "Press Ctrl+C to exit\n",
+            "2026-12-12 10:00:00,000 INFO WhatsApp'a bağlandı.\n",
+            "\n",
+        ]
+        self.assertTrue(all(bot.show_on_console(l) for l in shown))
+        self.assertFalse(any(bot.show_on_console(l) for l in hidden))
+
+
 if __name__ == "__main__":
     unittest.main()

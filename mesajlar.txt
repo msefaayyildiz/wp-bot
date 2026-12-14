@@ -1,0 +1,9 @@
+# Hazır doğum günü mesajları. Her satır bir mesajdır.
+# Kişiye özel mesajı (contacts.csv'de message sütunu) boş olanlara bunlardan biri rastgele gider.
+# {name} yerine kişinin adı gelir. Başka {...} yer tutucusu kullanmayın.
+# Boş satırlar ve # ile başlayan satırlar dikkate alınmaz. Dosyayı UTF-8 olarak kaydedin.
+# Değişiklik hemen geçerli olur. Kontrol için: run.bat --dry-run --as-of "2026-03-15 10:00"
+
+İyi ki doğdun {name}! 🎂 Yeni yaşın sağlık, huzur ve mutluluk getirsin. 🎉
+Doğum günün kutlu olsun {name}! 🎈 Nice mutlu yıllara! 🥳
+{name}, yeni yaşın hayırlı olsun! 🎁 Dilediğin her şey gerçek olsun. 🎂
